@@ -1,0 +1,132 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* ==========================================================================
+   Samir's Newsletter — Modern Elegant Editorial Design System
+   Clean Alabaster Canvas • Refined Midnight Navy • Calm Eucalyptus Teal
+   ========================================================================== */
+:root {
+  --paper: oklch(98.6% 0.002 250);
+  --paper-subtle: oklch(96.4% 0.004 250);
+  --sheet: #ffffff;
+  --ink: oklch(19% 0.024 255);
+  --ink-secondary: oklch(40% 0.018 255);
+  --ink-muted: oklch(55% 0.014 255);
+  --rule: oklch(91.5% 0.006 250);
+  --rule-strong: oklch(82% 0.012 252);
+  --accent-navy: oklch(22% 0.042 255);
+  --accent-eucalyptus: oklch(48% 0.095 174);
+  --accent-eucalyptus-soft: oklch(95.5% 0.022 174);
+  --accent-ochre: oklch(60% 0.115 76);
+  --accent-ochre-soft: oklch(96% 0.025 80);
+  --accent-alert: oklch(54% 0.195 25);
+  --accent-alert-soft: oklch(96% 0.024 25);
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 1px 1px rgba(15, 23, 42, 0.02);
+  --shadow-hover: 0 10px 28px -10px rgba(15, 23, 42, 0.10), 0 2px 6px rgba(15, 23, 42, 0.04);
+}
+
+.dark {
+  --paper: oklch(14.5% 0.018 255);
+  --paper-subtle: oklch(18% 0.02 255);
+  --sheet: oklch(19.5% 0.02 255);
+  --ink: oklch(95% 0.006 250);
+  --ink-secondary: oklch(78% 0.01 250);
+  --ink-muted: oklch(62% 0.012 250);
+  --rule: oklch(27% 0.018 255);
+  --rule-strong: oklch(36% 0.02 255);
+  --accent-navy: oklch(92% 0.01 250);
+  --accent-eucalyptus: oklch(68% 0.105 174);
+  --accent-eucalyptus-soft: oklch(24% 0.04 174);
+  --accent-ochre: oklch(76% 0.105 78);
+  --accent-ochre-soft: oklch(25% 0.038 78);
+  --accent-alert: oklch(66% 0.18 25);
+  --accent-alert-soft: oklch(24% 0.05 25);
+  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.25);
+  --shadow-hover: 0 12px 28px -8px rgba(0, 0, 0, 0.45);
+}
+
+@theme inline {
+  --font-sans: var(--font-body), system-ui, -apple-system, sans-serif;
+  --font-serif: var(--font-display), Georgia, serif;
+  --font-mono: var(--font-code), ui-monospace, SFMono-Regular, monospace;
+}
+
+html {
+  scroll-behavior: smooth;
+  background-color: var(--paper);
+}
+
+body {
+  background-color: var(--paper);
+  color: var(--ink);
+  font-family: var(--font-body), system-ui, -apple-system, sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* Modern Editorial Typography */
+.editorial-display {
+  font-family: var(--font-display), Georgia, serif;
+  font-weight: 500;
+  letter-spacing: -0.02em;
+  line-height: 1.14;
+}
+
+.editorial-headline {
+  font-family: var(--font-display), Georgia, serif;
+  font-weight: 500;
+  letter-spacing: -0.012em;
+  line-height: 1.24;
+}
+
+.editorial-kicker {
+  font-family: var(--font-body), system-ui, sans-serif;
+  font-size: 0.72rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+/* Modern Clean Card Primitives */
+.modern-card {
+  background-color: var(--sheet);
+  border: 1px solid var(--rule);
+  border-radius: 1rem;
+  box-shadow: var(--shadow-card);
+}
+
+.modern-card-hover {
+  transition: border-color 180ms ease, box-shadow 220ms ease, transform 220ms ease;
+}
+
+.modern-card-hover:hover {
+  border-color: var(--rule-strong);
+  box-shadow: var(--shadow-hover);
+  transform: translateY(-1px);
+}
+
+/* Accessible focus outlines (WCAG 2.2 AA) */
+*:focus-visible {
+  outline: 2px solid var(--accent-eucalyptus);
+  outline-offset: 2px;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  body {
+    background: #ffffff !important;
+    color: #000000 !important;
+  }
+}

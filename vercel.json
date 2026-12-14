@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": "nextjs",
+  "regions": ["syd1"],
+  "crons": [
+    {
+      "path": "/api/ingestion/run?tier=breaking",
+      "schedule": "30 20 * * *"
+    },
+    {
+      "path": "/api/cron/briefing",
+      "schedule": "0 21 * * *"
+    }
+  ]
+}
