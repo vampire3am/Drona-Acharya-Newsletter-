@@ -1,0 +1,41 @@
+name: Auto-Sync Live Australian News
+
+on:
+  schedule:
+    # Runs 24/7 every 10 minutes to keep Neon PostgreSQL fresh with the latest Australian news & migration updates
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: auto-sync-live-news
+  cancel-in-progress: false
+
+jobs:
+  sync-news:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Trigger Live RSS Ingestion on Production
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+          APP_URL: https://samirs-newsletter.vercel.app
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "CRON_SECRET is not configured in GitHub repository secrets."
+            exit 1
+          fi
+
+          echo "Syncing live Australian news feeds into Neon PostgreSQL..."
+          HTTP_STATUS=$(curl -sS -o response.json -w "%{http_code}" \
+            --max-time 60 \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            "${APP_URL}/api/ingestion/run?tier=all&enrich=false")
+
+          echo "HTTP status: ${HTTP_STATUS}"
+          cat response.json
+          echo ""
+
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "Live ingestion failed with status ${HTTP_STATUS}"
+            exit 1
+          fi

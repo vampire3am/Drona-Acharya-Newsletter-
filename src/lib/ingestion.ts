@@ -1,10 +1,12 @@
 import crypto from "crypto";
 import { XMLParser } from "fast-xml-parser";
-import { eq } from "drizzle-orm";
+import { sql } from "drizzle-orm";
 import { getDb, schema } from "@/db";
 import {
+  getLiveSyncStatus,
   loadStore,
   saveStore,
+  updateLiveSyncStatus,
   type StoredArticle,
   type StoredIngestionJob,
 } from "./store";
@@ -31,6 +33,189 @@ export interface ParsedFeedItem {
   imageUrl?: string;
 }
 
+interface ImageCandidate {
+  url: string;
+  width: number;
+  height: number;
+  order: number;
+}
+
+function toArray<T>(val: T | T[] | undefined | null): T[] {
+  if (val === undefined || val === null) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
+function parseDimension(value: unknown): number {
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return value;
+  if (typeof value === "string") {
+    const n = Number.parseInt(value.replace(/px$/i, "").trim(), 10);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+function inferDimensionsFromUrl(url: string): { width: number; height: number } {
+  let width = 0;
+  let height = 0;
+  try {
+    const parsed = new URL(url);
+    const wParam =
+      parsed.searchParams.get("width") ||
+      parsed.searchParams.get("w") ||
+      parsed.searchParams.get("imwidth");
+    const hParam = parsed.searchParams.get("height") || parsed.searchParams.get("h");
+    if (wParam) width = parseDimension(wParam);
+    if (hParam) height = parseDimension(hParam);
+  } catch {
+    // Ignore malformed URLs
+  }
+
+  if (!width) {
+    const dimMatch = url.match(/[^\d](\d{3,4})x(\d{3,4})(?:[^\d]|$)/i);
+    if (dimMatch) {
+      width = parseDimension(dimMatch[1]);
+      height = parseDimension(dimMatch[2]);
+    }
+  }
+  return { width, height };
+}
+
+function isLikelyImageNode(node: Record<string, unknown>, url: string): boolean {
+  const mime = typeof node["@_type"] === "string" ? node["@_type"].toLowerCase() : "";
+  const medium = typeof node["@_medium"] === "string" ? node["@_medium"].toLowerCase() : "";
+
+  if (mime) {
+    if (mime.startsWith("image/")) return true;
+    if (mime.startsWith("audio/") || mime.startsWith("video/") || mime.includes("pdf")) return false;
+  }
+  if (medium) {
+    if (medium === "image") return true;
+    if (medium === "video" || medium === "audio") return false;
+  }
+
+  const lowerUrl = url.toLowerCase();
+  if (/\.(mp3|mp4|m4a|wav|mov|webm|pdf)(\?|$)/i.test(lowerUrl)) return false;
+  if (/\.(jpe?g|png|webp|avif|gif)(\?|$)/i.test(lowerUrl)) return true;
+  // Known image CDN endpoints without file extensions (e.g. ABC live-production, Guardian i.guim.co.uk)
+  if (/(i\.guim\.co\.uk|live-production\.wcms\.abc-cdn\.net\.au|images\.sbs\.com\.au|cloudfront\.net)/i.test(lowerUrl)) {
+    return true;
+  }
+  return !mime;
+}
+
+function scoreImageCandidate(c: ImageCandidate): number {
+  let score = c.width > 0 ? c.width : 420;
+
+  // Strongly penalise tiny thumbnails (e.g. Guardian 140px thumbnails)
+  if (c.width > 0 && c.width < 260) {
+    score -= 1200;
+  } else if (c.width > 0 && c.width < 400) {
+    score -= 400;
+  }
+
+  // Prefer landscape widescreen photos matching our 16:9 / 16:10 cards
+  if (c.width > 0 && c.height > 0) {
+    const ratio = c.width / c.height;
+    if (ratio >= 1.3 && ratio <= 2.2) {
+      score += 350;
+    } else if (ratio >= 1.0 && ratio < 1.3) {
+      score += 120;
+    } else if (ratio < 0.9) {
+      score -= 250;
+    }
+  }
+
+  // Slight tie-breaker preferring later/larger entries in ascending RSS media arrays
+  score += c.order * 0.01;
+  return score;
+}
+
+/**
+ * Extracts the sharpest, highest-resolution landscape image URL from an RSS/Atom item.
+ * Handles Guardian's multi-size <media:content> arrays (picks 700px over 140px),
+ * ABC News's nested <media:group><media:content> (picks 862x485 HD), SBS <enclosure>,
+ * Atom enclosures, and HTML <img> fallbacks.
+ */
+export function extractBestImageUrl(
+  item: Record<string, unknown>,
+  rawHtmlFallback?: string
+): string | undefined {
+  const rawNodes: Record<string, unknown>[] = [];
+
+  // 1. Nested <media:group> (used by ABC News for HD 862x485 landscape images)
+  for (const group of toArray(item["media:group"] as Record<string, unknown> | Record<string, unknown>[])) {
+    if (group && typeof group === "object") {
+      for (const mc of toArray(group["media:content"] as Record<string, unknown> | Record<string, unknown>[])) {
+        if (mc && typeof mc === "object") rawNodes.push(mc);
+      }
+      for (const mt of toArray(group["media:thumbnail"] as Record<string, unknown> | Record<string, unknown>[])) {
+        if (mt && typeof mt === "object") rawNodes.push(mt);
+      }
+    }
+  }
+
+  // 2. Top-level <media:content>, <media:thumbnail>, <enclosure>
+  for (const key of ["media:content", "media:thumbnail", "enclosure"] as const) {
+    for (const node of toArray(item[key] as Record<string, unknown> | Record<string, unknown>[])) {
+      if (node && typeof node === "object") rawNodes.push(node);
+    }
+  }
+
+  // 3. Atom <link rel="enclosure" type="image/...">
+  for (const linkNode of toArray(item.link as Record<string, unknown> | Record<string, unknown>[])) {
+    if (
+      linkNode &&
+      typeof linkNode === "object" &&
+      linkNode["@_rel"] === "enclosure"
+    ) {
+      rawNodes.push(linkNode);
+    }
+  }
+
+  const candidates: ImageCandidate[] = [];
+  const seen = new Set<string>();
+
+  for (let i = 0; i < rawNodes.length; i++) {
+    const node = rawNodes[i];
+    const rawUrl =
+      typeof node["@_url"] === "string"
+        ? node["@_url"].trim()
+        : typeof node["@_href"] === "string"
+          ? node["@_href"].trim()
+          : "";
+    if (!rawUrl || !/^https?:\/\//i.test(rawUrl)) continue;
+    if (seen.has(rawUrl)) continue;
+    if (!isLikelyImageNode(node, rawUrl)) continue;
+
+    seen.add(rawUrl);
+    const attrW = parseDimension(node["@_width"]);
+    const attrH = parseDimension(node["@_height"]);
+    const inferred = !attrW || !attrH ? inferDimensionsFromUrl(rawUrl) : { width: 0, height: 0 };
+
+    candidates.push({
+      url: rawUrl,
+      width: attrW || inferred.width,
+      height: attrH || inferred.height,
+      order: i,
+    });
+  }
+
+  // 4. Fallback: inline <img src="..."> in HTML description/content when no media tags exist
+  if (candidates.length === 0 && rawHtmlFallback) {
+    const imgMatch = rawHtmlFallback.match(/<img[^>]+src=["'](https?:\/\/[^"']+)["']/i);
+    if (imgMatch?.[1]) {
+      const url = imgMatch[1].trim();
+      const inferred = inferDimensionsFromUrl(url);
+      candidates.push({ url, width: inferred.width, height: inferred.height, order: 0 });
+    }
+  }
+
+  if (candidates.length === 0) return undefined;
+
+  candidates.sort((a, b) => scoreImageCandidate(b) - scoreImageCandidate(a));
+  return candidates[0].url;
+}
+
 export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
   const parsed = xmlParser.parse(xml);
   const items: ParsedFeedItem[] = [];
@@ -47,13 +232,7 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
         typeof item.description === "string"
           ? item.description
           : item.description?.["#text"] || item["content:encoded"] || "";
-      const mediaContent = item["media:content"] || item["media:thumbnail"] || item.enclosure;
-      let imageUrl: string | undefined;
-      if (Array.isArray(mediaContent)) {
-        imageUrl = mediaContent[0]?.["@_url"];
-      } else if (mediaContent && typeof mediaContent === "object") {
-        imageUrl = mediaContent["@_url"];
-      }
+      const imageUrl = extractBestImageUrl(item as Record<string, unknown>, String(rawDesc));
       const pubDate = item.pubDate || item["dc:date"] || item.updated || new Date().toISOString();
       const parsedDate = new Date(pubDate);
       items.push({
@@ -64,7 +243,7 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
           ? new Date().toISOString()
           : parsedDate.toISOString(),
         author: item["dc:creator"] || item.author || undefined,
-        imageUrl: typeof imageUrl === "string" ? imageUrl : undefined,
+        imageUrl,
       });
     }
     return items;
@@ -92,6 +271,7 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
           : entry.summary?.["#text"] ||
             (typeof entry.content === "string" ? entry.content : entry.content?.["#text"]) ||
             "";
+      const imageUrl = extractBestImageUrl(entry as Record<string, unknown>, String(rawSummary));
       const pubDate = entry.published || entry.updated || new Date().toISOString();
       const parsedDate = new Date(pubDate);
       items.push({
@@ -102,6 +282,7 @@ export function parseRssOrAtomXml(xml: string): ParsedFeedItem[] {
           ? new Date().toISOString()
           : parsedDate.toISOString(),
         author: typeof entry.author?.name === "string" ? entry.author.name : undefined,
+        imageUrl,
       });
     }
   }
@@ -271,6 +452,52 @@ function triggerAlertRulesForArticle(article: StoredArticle) {
 }
 
 let activeIngestionLock = false;
+let activeAutoSyncPromise: Promise<{ synced: boolean; lastSuccessfulSyncAt: string | null }> | null = null;
+
+async function upsertArticleToNeon(
+  db: NonNullable<ReturnType<typeof getDb>>,
+  sourceId: string,
+  article: StoredArticle
+): Promise<void> {
+  await db
+    .insert(schema.articles)
+    .values({
+      sourceId,
+      canonicalUrl: article.canonicalUrl,
+      urlHash: article.urlHash,
+      contentHash: article.contentHash,
+      title: article.title,
+      excerpt: article.excerpt,
+      shortSummary: article.shortSummary,
+      detailedSummary: article.detailedSummary,
+      keyTakeaways: article.keyTakeaways,
+      author: article.author,
+      imageUrl: article.imageUrl,
+      primaryCategorySlug: article.primaryCategorySlug,
+      isOfficialAnnouncement: article.isOfficialAnnouncement,
+      isMigrationRelated: article.isMigrationRelated,
+      isBreaking: article.isBreaking,
+      importanceLevel: article.importanceLevel,
+      affectedVisas: article.affectedVisas,
+      affectedOccupations: article.affectedOccupations,
+      relevantStates: article.relevantStates,
+      uncertaintyNotes: article.uncertaintyNotes,
+      reviewStatus: article.reviewStatus,
+      publishedAt: new Date(article.publishedAt),
+    })
+    .onConflictDoUpdate({
+      target: schema.articles.urlHash,
+      set: {
+        title: article.title,
+        excerpt: article.excerpt,
+        contentHash: article.contentHash,
+        imageUrl: article.imageUrl
+          ? article.imageUrl
+          : sql`${schema.articles.imageUrl}`,
+        updatedAt: new Date(),
+      },
+    });
+}
 
 export async function runLiveIngestion(options?: {
   tier?: string;
@@ -320,216 +547,218 @@ export async function runLiveIngestion(options?: {
           .map((f) => ({ source: s, feed: f }))
       );
 
+    // Fetch all enabled RSS/Atom feeds concurrently with a tight per-feed timeout so syncs complete in ~2s
+    const fetchedFeeds = await Promise.all(
+      enabledFeeds.map(async ({ source, feed }) => {
+        const check = validateExternalSourceUrl(feed.feedUrl, allowedDomains);
+        if (!check.ok) {
+          store.sourceHealth[source.slug] = {
+            sourceSlug: source.slug,
+            status: "restricted",
+            consecutiveFailures: (store.sourceHealth[source.slug]?.consecutiveFailures ?? 0) + 1,
+            lastError: check.reason,
+            checkedAt: new Date().toISOString(),
+          };
+          return { source, feed, items: null as ParsedFeedItem[] | null };
+        }
+
+        const fetchStart = Date.now();
+        try {
+          const controller = new AbortController();
+          const timeout = setTimeout(() => controller.abort(), 6_500);
+          const response = await fetch(feed.feedUrl, {
+            signal: controller.signal,
+            headers: {
+              "User-Agent": "SamirsNewsletter-AUSIntelligence/1.0 (+https://samirs-newsletter.vercel.app)",
+              Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
+            },
+            cache: "no-store",
+          });
+          clearTimeout(timeout);
+
+          const latencyMs = Date.now() - fetchStart;
+          if (!response.ok) {
+            store.sourceHealth[source.slug] = {
+              sourceSlug: source.slug,
+              status: response.status === 403 ? "restricted" : "degraded",
+              httpStatus: response.status,
+              latencyMs,
+              consecutiveFailures: (store.sourceHealth[source.slug]?.consecutiveFailures ?? 0) + 1,
+              lastError: `HTTP ${response.status} ${response.statusText}`,
+              checkedAt: new Date().toISOString(),
+            };
+            return { source, feed, items: null as ParsedFeedItem[] | null };
+          }
+
+          const xml = await response.text();
+          const items = parseRssOrAtomXml(xml).slice(0, 15);
+          store.sourceHealth[source.slug] = {
+            sourceSlug: source.slug,
+            status: "healthy",
+            httpStatus: response.status,
+            latencyMs,
+            consecutiveFailures: 0,
+            lastSuccessAt: new Date().toISOString(),
+            checkedAt: new Date().toISOString(),
+          };
+          return { source, feed, items };
+        } catch (err) {
+          store.sourceHealth[source.slug] = {
+            sourceSlug: source.slug,
+            status: "offline",
+            latencyMs: Date.now() - fetchStart,
+            consecutiveFailures: (store.sourceHealth[source.slug]?.consecutiveFailures ?? 0) + 1,
+            lastError: err instanceof Error ? err.message : String(err),
+            checkedAt: new Date().toISOString(),
+          };
+          return { source, feed, items: null as ParsedFeedItem[] | null };
+        }
+      })
+    );
+
+    // Load Neon source ID map once per sync instead of per-article queries
+    const db = getDb();
+    const neonSourceIdBySlug = new Map<string, string>();
+    if (db) {
+      try {
+        const dbSources = await db.select().from(schema.sources);
+        for (const row of dbSources) {
+          neonSourceIdBySlug.set(row.slug, row.id);
+        }
+      } catch {
+        // Non-fatal; fallback to local store
+      }
+    }
+
     let aiEnrichedCount = 0;
     const maxAiPerRun = options?.maxAiPerRun ?? 4;
     const shouldUseAi = Boolean(options?.enrichWithAi && isGeminiConfigured());
+    const dbUpserts: Array<Promise<void>> = [];
 
-    for (const { source, feed } of enabledFeeds) {
-      const check = validateExternalSourceUrl(feed.feedUrl, allowedDomains);
-      if (!check.ok) {
-        store.sourceHealth[source.slug] = {
-          sourceSlug: source.slug,
-          status: "restricted",
-          consecutiveFailures: (store.sourceHealth[source.slug]?.consecutiveFailures ?? 0) + 1,
-          lastError: check.reason,
-          checkedAt: new Date().toISOString(),
-        };
-        continue;
-      }
+    for (const { source, feed, items } of fetchedFeeds) {
+      if (!items) continue;
+      job.sourcesProcessed += 1;
+      const neonSourceId = neonSourceIdBySlug.get(source.slug);
 
-      const fetchStart = Date.now();
-      try {
-        const controller = new AbortController();
-        const timeout = setTimeout(() => controller.abort(), 10_000);
-        const response = await fetch(feed.feedUrl, {
-          signal: controller.signal,
-          headers: {
-            "User-Agent": "SamirsNewsletter-AUSIntelligence/1.0 (+https://samirsnewsletter.com.au)",
-            Accept: "application/rss+xml, application/atom+xml, application/xml, text/xml",
-          },
-          cache: "no-store",
-        });
-        clearTimeout(timeout);
+      for (const item of items) {
+        let canonicalUrl: string;
+        try {
+          canonicalUrl = normalizeCanonicalUrl(item.link);
+        } catch {
+          continue;
+        }
+        const urlHash = sha256(canonicalUrl);
+        const contentHash = sha256(`${item.title}|${item.excerpt}`);
 
-        const latencyMs = Date.now() - fetchStart;
-        if (!response.ok) {
-          store.sourceHealth[source.slug] = {
-            sourceSlug: source.slug,
-            status: response.status === 403 ? "restricted" : "degraded",
-            httpStatus: response.status,
-            latencyMs,
-            consecutiveFailures: (store.sourceHealth[source.slug]?.consecutiveFailures ?? 0) + 1,
-            lastError: `HTTP ${response.status} ${response.statusText}`,
-            checkedAt: new Date().toISOString(),
+        const existingIdx = store.articles.findIndex((a) => a.urlHash === urlHash);
+        if (existingIdx >= 0) {
+          const existing = store.articles[existingIdx];
+          const imageUpgraded = Boolean(item.imageUrl && item.imageUrl !== existing.imageUrl);
+          if (existing.contentHash === contentHash && !imageUpgraded) {
+            job.duplicatesSkipped += 1;
+            continue;
+          }
+          // Updated article content or upgraded HD image
+          const updatedArticle: StoredArticle = {
+            ...existing,
+            title: item.title,
+            excerpt: item.excerpt,
+            imageUrl: item.imageUrl ?? existing.imageUrl,
+            contentHash,
+            updatedAt: new Date().toISOString(),
           };
+          store.articles[existingIdx] = updatedArticle;
+          job.articlesUpdated += 1;
+          if (db && neonSourceId) {
+            dbUpserts.push(
+              upsertArticleToNeon(db, neonSourceId, updatedArticle).catch(() => undefined)
+            );
+          }
           continue;
         }
 
-        const xml = await response.text();
-        const items = parseRssOrAtomXml(xml).slice(0, 15);
-        job.sourcesProcessed += 1;
+        const det = classifyArticleDeterministically(
+          item.title,
+          item.excerpt,
+          feed.defaultCategorySlug
+        );
 
-        store.sourceHealth[source.slug] = {
+        const nowIso = new Date().toISOString();
+        const newArticle: StoredArticle = {
+          id: crypto.randomUUID(),
           sourceSlug: source.slug,
-          status: "healthy",
-          httpStatus: response.status,
-          latencyMs,
-          consecutiveFailures: 0,
-          lastSuccessAt: new Date().toISOString(),
-          checkedAt: new Date().toISOString(),
+          sourceName: source.name,
+          sourceDomain: source.domain,
+          canonicalUrl,
+          urlHash,
+          contentHash,
+          title: item.title,
+          excerpt: item.excerpt,
+          shortSummary: item.excerpt ? item.excerpt.slice(0, 260) : undefined,
+          keyTakeaways: [],
+          author: item.author,
+          imageUrl: item.imageUrl,
+          primaryCategorySlug: det.primaryCategorySlug,
+          secondaryCategories: det.secondaryCategories,
+          isOfficialAnnouncement: source.isOfficial,
+          isMigrationRelated: det.isMigrationRelated,
+          isBreaking: feed.tier === "breaking",
+          importanceLevel: det.importanceLevel,
+          affectedVisas: det.affectedVisas,
+          affectedOccupations: [],
+          relevantStates: det.relevantStates,
+          reviewStatus: "auto_processed",
+          publishedAt: item.publishedAt,
+          ingestedAt: nowIso,
+          updatedAt: nowIso,
+          clusterKey: det.clusterKey,
         };
 
-        for (const item of items) {
-          let canonicalUrl: string;
-          try {
-            canonicalUrl = normalizeCanonicalUrl(item.link);
-          } catch {
-            continue;
-          }
-          const urlHash = sha256(canonicalUrl);
-          const contentHash = sha256(`${item.title}|${item.excerpt}`);
-
-          const existingIdx = store.articles.findIndex((a) => a.urlHash === urlHash);
-          if (existingIdx >= 0) {
-            if (store.articles[existingIdx].contentHash === contentHash) {
-              job.duplicatesSkipped += 1;
-              continue;
-            }
-            // Updated article
-            store.articles[existingIdx] = {
-              ...store.articles[existingIdx],
-              title: item.title,
-              excerpt: item.excerpt,
-              contentHash,
-              updatedAt: new Date().toISOString(),
-            };
-            job.articlesUpdated += 1;
-            continue;
-          }
-
-          const det = classifyArticleDeterministically(
-            item.title,
-            item.excerpt,
-            feed.defaultCategorySlug
-          );
-
-          const nowIso = new Date().toISOString();
-          const newArticle: StoredArticle = {
-            id: crypto.randomUUID(),
-            sourceSlug: source.slug,
-            sourceName: source.name,
-            sourceDomain: source.domain,
-            canonicalUrl,
-            urlHash,
-            contentHash,
-            title: item.title,
-            excerpt: item.excerpt,
-            shortSummary: item.excerpt ? item.excerpt.slice(0, 260) : undefined,
-            keyTakeaways: [],
-            author: item.author,
-            imageUrl: item.imageUrl,
-            primaryCategorySlug: det.primaryCategorySlug,
-            secondaryCategories: det.secondaryCategories,
-            isOfficialAnnouncement: source.isOfficial,
-            isMigrationRelated: det.isMigrationRelated,
-            isBreaking: feed.tier === "breaking",
-            importanceLevel: det.importanceLevel,
-            affectedVisas: det.affectedVisas,
-            affectedOccupations: [],
-            relevantStates: det.relevantStates,
-            reviewStatus: "auto_processed",
-            publishedAt: item.publishedAt,
-            ingestedAt: nowIso,
-            updatedAt: nowIso,
-            clusterKey: det.clusterKey,
-          };
-
-          // Selective AI enrichment for migration or high-priority items (keeps ingestion fast & within quota)
-          if (
-            shouldUseAi &&
-            aiEnrichedCount < maxAiPerRun &&
-            (newArticle.isMigrationRelated || newArticle.importanceLevel === "high" || aiEnrichedCount < 2)
-          ) {
-            const enriched = await enrichArticleWithGemini({
-              title: newArticle.title,
-              excerpt: newArticle.excerpt,
-              sourceName: newArticle.sourceName,
-              defaultCategorySlug: newArticle.primaryCategorySlug,
-            });
-            if (enriched) {
-              aiEnrichedCount += 1;
-              newArticle.shortSummary = enriched.shortSummary;
-              newArticle.detailedSummary = enriched.detailedSummary;
-              newArticle.keyTakeaways = enriched.keyTakeaways;
-              newArticle.primaryCategorySlug = enriched.primaryCategorySlug;
-              newArticle.isMigrationRelated = enriched.isMigrationRelated;
-              newArticle.importanceLevel = enriched.importanceLevel;
-              newArticle.affectedVisas = Array.from(
-                new Set([...newArticle.affectedVisas, ...enriched.affectedVisas])
-              );
-              newArticle.affectedOccupations = enriched.affectedOccupations;
-              newArticle.relevantStates = Array.from(
-                new Set([...newArticle.relevantStates, ...enriched.relevantStates])
-              );
-              newArticle.uncertaintyNotes = enriched.uncertaintyNotes ?? undefined;
-            }
-          }
-
-          store.articles.unshift(newArticle);
-          job.articlesIngested += 1;
-          triggerAlertRulesForArticle(newArticle);
-
-          // Persist to Neon PostgreSQL when configured
-          const db = getDb();
-          if (db) {
-            try {
-              const sourceRow = await db.query.sources.findFirst({
-                where: eq(schema.sources.slug, source.slug),
-              });
-              if (sourceRow) {
-                await db
-                  .insert(schema.articles)
-                  .values({
-                    sourceId: sourceRow.id,
-                    canonicalUrl: newArticle.canonicalUrl,
-                    urlHash: newArticle.urlHash,
-                    contentHash: newArticle.contentHash,
-                    title: newArticle.title,
-                    excerpt: newArticle.excerpt,
-                    shortSummary: newArticle.shortSummary,
-                    detailedSummary: newArticle.detailedSummary,
-                    keyTakeaways: newArticle.keyTakeaways,
-                    author: newArticle.author,
-                    imageUrl: newArticle.imageUrl,
-                    primaryCategorySlug: newArticle.primaryCategorySlug,
-                    isOfficialAnnouncement: newArticle.isOfficialAnnouncement,
-                    isMigrationRelated: newArticle.isMigrationRelated,
-                    isBreaking: newArticle.isBreaking,
-                    importanceLevel: newArticle.importanceLevel,
-                    affectedVisas: newArticle.affectedVisas,
-                    affectedOccupations: newArticle.affectedOccupations,
-                    relevantStates: newArticle.relevantStates,
-                    uncertaintyNotes: newArticle.uncertaintyNotes,
-                    reviewStatus: newArticle.reviewStatus,
-                    publishedAt: new Date(newArticle.publishedAt),
-                  })
-                  .onConflictDoNothing({ target: schema.articles.urlHash });
-              }
-            } catch {
-              // Keep local store consistent even if DB migration hasn't run
-            }
+        // Selective AI enrichment for migration or high-priority items (keeps ingestion fast & within quota)
+        if (
+          shouldUseAi &&
+          aiEnrichedCount < maxAiPerRun &&
+          (newArticle.isMigrationRelated || newArticle.importanceLevel === "high" || aiEnrichedCount < 2)
+        ) {
+          const enriched = await enrichArticleWithGemini({
+            title: newArticle.title,
+            excerpt: newArticle.excerpt,
+            sourceName: newArticle.sourceName,
+            defaultCategorySlug: newArticle.primaryCategorySlug,
+          });
+          if (enriched) {
+            aiEnrichedCount += 1;
+            newArticle.shortSummary = enriched.shortSummary;
+            newArticle.detailedSummary = enriched.detailedSummary;
+            newArticle.keyTakeaways = enriched.keyTakeaways;
+            newArticle.primaryCategorySlug = enriched.primaryCategorySlug;
+            newArticle.isMigrationRelated = enriched.isMigrationRelated;
+            newArticle.importanceLevel = enriched.importanceLevel;
+            newArticle.affectedVisas = Array.from(
+              new Set([...newArticle.affectedVisas, ...enriched.affectedVisas])
+            );
+            newArticle.affectedOccupations = enriched.affectedOccupations;
+            newArticle.relevantStates = Array.from(
+              new Set([...newArticle.relevantStates, ...enriched.relevantStates])
+            );
+            newArticle.uncertaintyNotes = enriched.uncertaintyNotes ?? undefined;
           }
         }
-      } catch (err) {
-        store.sourceHealth[source.slug] = {
-          sourceSlug: source.slug,
-          status: "offline",
-          latencyMs: Date.now() - fetchStart,
-          consecutiveFailures: (store.sourceHealth[source.slug]?.consecutiveFailures ?? 0) + 1,
-          lastError: err instanceof Error ? err.message : String(err),
-          checkedAt: new Date().toISOString(),
-        };
+
+        store.articles.unshift(newArticle);
+        job.articlesIngested += 1;
+        triggerAlertRulesForArticle(newArticle);
+
+        if (db && neonSourceId) {
+          dbUpserts.push(
+            upsertArticleToNeon(db, neonSourceId, newArticle).catch(() => undefined)
+          );
+        }
       }
+    }
+
+    if (dbUpserts.length > 0) {
+      await Promise.allSettled(dbUpserts);
     }
 
     // Keep latest 600 articles in local cache sorted by publishedAt
@@ -546,8 +775,66 @@ export async function runLiveIngestion(options?: {
     store.ingestionJobs = store.ingestionJobs.slice(0, 100);
     saveStore(store);
 
+    await updateLiveSyncStatus({
+      lastAttemptAt: job.finishedAt,
+      ...(job.sourcesProcessed > 0 ? { lastSuccessfulSyncAt: job.finishedAt } : {}),
+      sourcesProcessed: job.sourcesProcessed,
+      articlesIngested: job.articlesIngested,
+      articlesUpdated: job.articlesUpdated,
+    });
+
     return job;
   } finally {
     activeIngestionLock = false;
   }
+}
+
+/**
+ * Ensures news in Neon PostgreSQL is fresh (default max age: 5 minutes).
+ * Uses a single-flight promise lock and checks Neon's live_sync_status so
+ * stateless Vercel serverless instances never hammer RSS feeds redundantly.
+ */
+export async function ensureFreshNews(options?: {
+  maxAgeMs?: number;
+  timeoutMs?: number;
+  force?: boolean;
+}): Promise<{ synced: boolean; lastSuccessfulSyncAt: string | null }> {
+  const maxAgeMs = options?.maxAgeMs ?? 5 * 60 * 1000;
+  const timeoutMs = options?.timeoutMs ?? 7_500;
+
+  const status = await getLiveSyncStatus(Boolean(options?.force));
+  const lastReference = status.lastAttemptAt || status.lastSuccessfulSyncAt;
+  const isStale =
+    Boolean(options?.force) ||
+    !lastReference ||
+    Date.now() - new Date(lastReference).getTime() >= maxAgeMs;
+
+  if (!isStale) {
+    return { synced: false, lastSuccessfulSyncAt: status.lastSuccessfulSyncAt };
+  }
+
+  if (!activeAutoSyncPromise) {
+    activeAutoSyncPromise = runLiveIngestion({ tier: "all", enrichWithAi: false })
+      .then((job) => ({
+        synced: job.sourcesProcessed > 0,
+        lastSuccessfulSyncAt: job.finishedAt ?? status.lastSuccessfulSyncAt,
+      }))
+      .catch(() => ({
+        synced: false,
+        lastSuccessfulSyncAt: status.lastSuccessfulSyncAt,
+      }))
+      .finally(() => {
+        activeAutoSyncPromise = null;
+      });
+  }
+
+  return Promise.race([
+    activeAutoSyncPromise,
+    new Promise<{ synced: boolean; lastSuccessfulSyncAt: string | null }>((resolve) =>
+      setTimeout(
+        () => resolve({ synced: false, lastSuccessfulSyncAt: status.lastSuccessfulSyncAt }),
+        timeoutMs
+      )
+    ),
+  ]);
 }

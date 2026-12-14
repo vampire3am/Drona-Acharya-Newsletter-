@@ -576,6 +576,91 @@ export async function recordAiUsage(entry: Omit<StoredAiUsage, "id" | "createdAt
   }
 }
 
+export interface LiveSyncStatus {
+  lastSuccessfulSyncAt: string | null;
+  lastAttemptAt: string | null;
+  sourcesProcessed: number;
+  articlesIngested: number;
+  articlesUpdated: number;
+}
+
+let cachedSyncStatus: { data: LiveSyncStatus; fetchedAt: number } | null = null;
+
+export async function getLiveSyncStatus(bypassCache = false): Promise<LiveSyncStatus> {
+  if (!bypassCache && cachedSyncStatus && Date.now() - cachedSyncStatus.fetchedAt < 20_000) {
+    return cachedSyncStatus.data;
+  }
+
+  const store = loadStore();
+  let status: LiveSyncStatus = {
+    lastSuccessfulSyncAt: store.lastSuccessfulSyncAt ?? null,
+    lastAttemptAt: store.lastSuccessfulSyncAt ?? null,
+    sourcesProcessed: 0,
+    articlesIngested: 0,
+    articlesUpdated: 0,
+  };
+
+  const db = getDb();
+  if (db) {
+    try {
+      const row = await db.query.applicationSettings.findFirst({
+        where: eq(schema.applicationSettings.key, "live_sync_status"),
+      });
+      if (row && row.value && typeof row.value === "object") {
+        const val = row.value as Partial<LiveSyncStatus>;
+        status = {
+          lastSuccessfulSyncAt: val.lastSuccessfulSyncAt ?? status.lastSuccessfulSyncAt,
+          lastAttemptAt: val.lastAttemptAt ?? val.lastSuccessfulSyncAt ?? status.lastAttemptAt,
+          sourcesProcessed: typeof val.sourcesProcessed === "number" ? val.sourcesProcessed : 0,
+          articlesIngested: typeof val.articlesIngested === "number" ? val.articlesIngested : 0,
+          articlesUpdated: typeof val.articlesUpdated === "number" ? val.articlesUpdated : 0,
+        };
+      }
+    } catch {
+      // Fallback gracefully to in-memory store
+    }
+  }
+
+  cachedSyncStatus = { data: status, fetchedAt: Date.now() };
+  return status;
+}
+
+export async function updateLiveSyncStatus(patch: Partial<LiveSyncStatus>): Promise<LiveSyncStatus> {
+  const current = await getLiveSyncStatus(true);
+  const next: LiveSyncStatus = {
+    ...current,
+    ...patch,
+  };
+  cachedSyncStatus = { data: next, fetchedAt: Date.now() };
+
+  const store = loadStore();
+  if (next.lastSuccessfulSyncAt) {
+    store.lastSuccessfulSyncAt = next.lastSuccessfulSyncAt;
+    saveStore(store);
+  }
+
+  const db = getDb();
+  if (db) {
+    try {
+      await db
+        .insert(schema.applicationSettings)
+        .values({
+          key: "live_sync_status",
+          value: next,
+          description: "Latest automated RSS live ingestion sync metadata across serverless instances.",
+        })
+        .onConflictDoUpdate({
+          target: schema.applicationSettings.key,
+          set: { value: next, updatedAt: new Date() },
+        });
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  return next;
+}
+
 export async function getRecentArticles(limit = 50): Promise<StoredArticle[]> {
   const db = getDb();
   if (db) {

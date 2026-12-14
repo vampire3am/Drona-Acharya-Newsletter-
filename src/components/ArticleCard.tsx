@@ -18,9 +18,10 @@ export function ArticleCard({
 }: ArticleCardProps) {
   const [saved, setSaved] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [imgFailed, setImgFailed] = useState(false);
+  const [failedImageUrl, setFailedImageUrl] = useState<string | null>(null);
 
   const effectiveVariant = compact ? "wire" : variant;
+  const imgFailed = Boolean(article.imageUrl && failedImageUrl === article.imageUrl);
   const showImage = Boolean(article.imageUrl && !imgFailed);
 
   const handleSave = async () => {
@@ -60,7 +61,10 @@ export function ArticleCard({
             <img
               src={article.imageUrl}
               alt={article.title}
-              onError={() => setImgFailed(true)}
+              loading="eager"
+              decoding="async"
+              fetchPriority="high"
+              onError={() => setFailedImageUrl(article.imageUrl ?? null)}
               className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
             />
           </a>
@@ -202,7 +206,9 @@ export function ArticleCard({
           <img
             src={article.imageUrl}
             alt={article.title}
-            onError={() => setImgFailed(true)}
+            loading="lazy"
+            decoding="async"
+            onError={() => setFailedImageUrl(article.imageUrl ?? null)}
             className="h-full w-full object-cover transition-transform duration-500 group-hover:scale-[1.03]"
           />
         </a>

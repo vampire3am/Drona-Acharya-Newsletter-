@@ -1,6 +1,7 @@
 import React from "react";
 import type { Metadata } from "next";
-import { getRecentArticles, loadStore } from "@/lib/store";
+import { getLiveSyncStatus, getRecentArticles } from "@/lib/store";
+import { ensureFreshNews } from "@/lib/ingestion";
 import { ArticleCard } from "@/components/ArticleCard";
 import { formatAuDateTime } from "@/lib/utils";
 
@@ -11,12 +12,20 @@ export const metadata: Metadata = {
 };
 
 export default async function BreakingNewsPage() {
-  const articles = await getRecentArticles(80);
+  try {
+    await ensureFreshNews({ maxAgeMs: 5 * 60 * 1000, timeoutMs: 6_500 });
+  } catch {
+    // Non-fatal
+  }
+
+  const [articles, syncStatus] = await Promise.all([
+    getRecentArticles(80),
+    getLiveSyncStatus(),
+  ]);
   const breaking = articles.filter(
     (a) => a.isBreaking || a.importanceLevel === "critical" || a.importanceLevel === "high"
   );
   const display = breaking.length > 0 ? breaking : articles.slice(0, 24);
-  const store = loadStore();
 
   return (
     <div className="space-y-8">
@@ -30,9 +39,9 @@ export default async function BreakingNewsPage() {
         <p suppressHydrationWarning className="mt-2 font-mono text-xs text-[var(--ink-muted)]">
           Last verified sync:{" "}
           <strong className="text-[var(--ink)]">
-            {store.lastSuccessfulSyncAt
-              ? formatAuDateTime(store.lastSuccessfulSyncAt)
-              : "Scheduled sync active"}
+            {syncStatus.lastSuccessfulSyncAt
+              ? formatAuDateTime(syncStatus.lastSuccessfulSyncAt)
+              : "Live auto-sync active"}
           </strong>
         </p>
       </header>

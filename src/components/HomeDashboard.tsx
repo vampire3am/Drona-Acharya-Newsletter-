@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   ArrowRight,
@@ -32,22 +32,100 @@ interface HomeDashboardProps {
   databaseMode: string;
 }
 
+const LIVE_POLL_INTERVAL_MS = 60_000;
+
 export function HomeDashboard({
   settings,
-  articles,
+  articles: initialArticles,
   policies,
   states,
   latestBriefing,
   sourceHealth,
   enabledSourcesCount,
-  lastSuccessfulSyncAt,
+  lastSuccessfulSyncAt: initialLastSyncAt,
   databaseMode,
 }: HomeDashboardProps) {
+  const [liveArticles, setLiveArticles] = useState<StoredArticle[]>(initialArticles);
+  const [liveSyncAt, setLiveSyncAt] = useState<string | null>(initialLastSyncAt);
+  const [isRefreshingFeed, setIsRefreshingFeed] = useState(false);
+  const [newStoriesCount, setNewStoriesCount] = useState(0);
+  const [, setTimeTick] = useState(0);
   const [syncing, setSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
   const [activeFeedTab, setActiveFeedTab] = useState<
     "all" | "migration" | "official" | "sports"
   >("all");
+
+  const seenHashesRef = useRef<Set<string>>(
+    new Set(initialArticles.map((a) => a.urlHash))
+  );
+  const lastPollAtRef = useRef<number>(Date.now());
+
+  const pollLatestNews = useCallback(async (forceSync = false) => {
+    setIsRefreshingFeed(true);
+    try {
+      const qs = forceSync ? "?limit=60&forceSync=true" : "?limit=60";
+      const res = await fetch(`/api/news${qs}`, { cache: "no-store" });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        articles?: StoredArticle[];
+        lastSuccessfulSyncAt?: string | null;
+      };
+      lastPollAtRef.current = Date.now();
+      if (Array.isArray(data.articles) && data.articles.length > 0) {
+        let added = 0;
+        for (const a of data.articles) {
+          if (!seenHashesRef.current.has(a.urlHash)) {
+            added += 1;
+            seenHashesRef.current.add(a.urlHash);
+          }
+        }
+        setLiveArticles(data.articles);
+        if (added > 0) {
+          setNewStoriesCount(added);
+        }
+      }
+      if (data.lastSuccessfulSyncAt) {
+        setLiveSyncAt(data.lastSuccessfulSyncAt);
+      }
+    } catch {
+      // Silent retry on next polling cycle
+    } finally {
+      setIsRefreshingFeed(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const interval = setInterval(() => {
+      setTimeTick((t) => t + 1);
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void pollLatestNews(false);
+      }
+    }, LIVE_POLL_INTERVAL_MS);
+
+    const handleVisibility = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastPollAtRef.current >= LIVE_POLL_INTERVAL_MS
+      ) {
+        void pollLatestNews(false);
+      }
+    };
+
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      clearInterval(interval);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [pollLatestNews]);
+
+  useEffect(() => {
+    if (newStoriesCount <= 0) return;
+    const timer = setTimeout(() => setNewStoriesCount(0), 15_000);
+    return () => clearTimeout(timer);
+  }, [newStoriesCount]);
+
+  const articles = liveArticles;
 
   const migrationArticles = articles.filter((a) => a.isMigrationRelated);
   const officialArticles = articles.filter((a) => a.isOfficialAnnouncement);
@@ -116,13 +194,34 @@ export function HomeDashboard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          <span className="inline-flex items-center gap-1.5 rounded-full border border-[var(--rule)] bg-[var(--sheet)] px-3 py-1.5 text-[var(--ink-secondary)]">
-            <span className="h-2 w-2 rounded-full bg-[var(--accent-eucalyptus)]" />
-            <span suppressHydrationWarning>
-              {lastSuccessfulSyncAt
-                ? `Updated ${formatRelativeTime(lastSuccessfulSyncAt)}`
-                : "Live feeds connected"}
+          {newStoriesCount > 0 && (
+            <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-eucalyptus-soft)] px-3 py-1.5 font-semibold text-[var(--accent-eucalyptus)]">
+              +{newStoriesCount} new {newStoriesCount === 1 ? "story" : "stories"}
             </span>
+          )}
+          <span className="inline-flex items-center gap-2 rounded-full border border-[var(--rule)] bg-[var(--sheet)] px-3 py-1.5 text-[var(--ink-secondary)]">
+            <span className="relative flex h-2 w-2">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--accent-eucalyptus)] opacity-60" />
+              <span className="relative inline-flex h-2 w-2 rounded-full bg-[var(--accent-eucalyptus)]" />
+            </span>
+            <span suppressHydrationWarning>
+              Live ·{" "}
+              {liveSyncAt
+                ? `Updated ${formatRelativeTime(liveSyncAt)}`
+                : "Auto-updating"}
+            </span>
+            <button
+              type="button"
+              onClick={() => void pollLatestNews(true)}
+              disabled={isRefreshingFeed}
+              title="Check for breaking stories now"
+              aria-label="Check for breaking stories now"
+              className="ml-0.5 inline-flex items-center text-[var(--ink-muted)] transition hover:text-[var(--ink)] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${isRefreshingFeed ? "animate-spin" : ""}`}
+              />
+            </button>
           </span>
           <Link
             href="/discover"
